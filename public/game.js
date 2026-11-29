@@ -1248,12 +1248,15 @@ const cv = $('cv');
 let g = cv.getContext('2d');   // let：图鉴里画敌人小图时会临时换成离屏画布
 // 渲染倍率可变：辉光都关光了还是掉帧（弱手机的常态），就降采样。
 // 画布 CSS 尺寸不变，所以布局、点击坐标都不受影响。
-const DPR_MAX = Math.min(window.devicePixelRatio || 1, 2);
+// 渲染倍率上限 = 屏幕像素比 × 战场被放大的倍数（大屏上战场比逻辑尺寸大，不跟着提就会糊），最多 2
+let DPR_MAX = Math.min(window.devicePixelRatio || 1, 2);
+let renderK = 1;              // 掉帧时的降采样系数（setRenderScale 记下来，换尺寸时沿用）
 let DPR = DPR_MAX;
 cv.width = Math.round(W * DPR);
 cv.height = Math.round(H * DPR);
 cv.style.aspectRatio = W + ' / ' + H;
 function setRenderScale(k) {
+  renderK = k;
   const d = clamp(DPR_MAX * k, 0.6, DPR_MAX);
   if (Math.abs(d - DPR) < 0.03) return;
   DPR = d;
@@ -1276,7 +1279,8 @@ const campaign = () => mode === 'campaign';
 const creative = () => mode === 'creative' || (campaign() && campStyle === 'creative');
 const boxMode = () => mode === 'box' || (campaign() && campStyle === 'box');
 const moveCd = 0;          // 手套没有冷却
-let energy, score, kills, wave, endless, pity, history;
+// pullHistory：最近开出的盲盒。别叫 history，顶层 let 会盖住 window.history，同页别的脚本（统计）会报错
+let energy, score, kills, wave, endless, pity, pullHistory;
 let grid, enemies, bullets, orbs, parts, floats, zaps, beams, mines, shells, tracers, saws, ebullets, allies, shocks;
 let nets, missiles, pools;
 let waveState, waveTimer, queue, spawnT, skyT, lastRows, surgeDone, surgeAt;
@@ -1289,7 +1293,7 @@ let time = 0;
 
 function initGame() {
   energy = 150; score = 0; kills = 0; wave = 0;
-  endless = false; pity = 0; history = [];
+  endless = false; pity = 0; pullHistory = [];
   grid = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
   pads = Array.from({ length: ROWS }, () => Array(COLS).fill(false));
   // 靠基地那两列的水面先给搭好码头：水多的图开局不该先交一笔过路费，
@@ -1590,8 +1594,8 @@ function placeBox(row, col) {
 function openBoxOnField(m) {
   const type = rollType();
   const info = MACHINES[type];
-  history.unshift(type);
-  if (history.length > 8) history.pop();
+  pullHistory.unshift(type);
+  if (pullHistory.length > 8) pullHistory.pop();
   const { row, col } = m;
   grid[row][col] = null;
   place(type, row, col);
@@ -1619,13 +1623,13 @@ function renderTray() {
   const pulls = $('pulls');
   if (pulls) {
     pulls.innerHTML = '';
-    if (!history.length) {
+    if (!pullHistory.length) {
       const s = document.createElement('span');
       s.className = 'histEmpty';
       s.textContent = '还没开过盲盒';
       pulls.appendChild(s);
     }
-    for (const type of history) {
+    for (const type of pullHistory) {
       const info = MACHINES[type];
       const mini = document.createElement('canvas');
       mini.width = 72; mini.height = 72;
@@ -5745,8 +5749,8 @@ function renderBoard(el, scores, note, mine, m) {
     rk.className = 'rk';
     rk.textContent = (i + 1) + '.';
     const nm = document.createElement('span');
-    nm.className = 'nm' + (mine && s.at === mine.at && s.name === mine.name ? ' me' : '');
-    nm.textContent = s.name + '（第' + s.wave + '波）';
+    nm.className = 'nm' + (s.me || (mine && s.at === mine.at && s.name === mine.name) ? ' me' : '');
+    nm.textContent = s.name + (s.wave ? '（第' + s.wave + '波）' : '');
     const sc = document.createElement('span');
     sc.className = 'sc';
     sc.textContent = s.score;
@@ -5754,15 +5758,39 @@ function renderBoard(el, scores, note, mine, m) {
     el.appendChild(row);
   });
 }
+// 云端排行榜，按顺序试三条路：
+//   1. 宿主页面提供的 window.mgCloud（可选）：
+//      { board(mode) → Promise<[{ name, score, me }]>, submit(mode, name, score) → Promise<{ rank, best, improved }> }
+//   2. 本仓库 Worker 的 /api/scores（要在 wrangler.jsonc 里绑定 KV）
+//   3. 都不行就存在本机浏览器里
+const LOCAL_NOTE = '（云端排行榜未启用，以下为本机记录）';
+async function cloudBoard(m) {
+  if (window.mgCloud) return await window.mgCloud.board(m);
+  const res = await fetch('/api/scores?mode=' + m);
+  const data = await res.json();
+  if (!data.ok) throw new Error('no_storage');
+  return data.scores;
+}
+async function cloudSubmit(m, name) {
+  if (window.mgCloud) {
+    const r = await window.mgCloud.submit(m, name, score);
+    return { rank: r && r.rank, best: r && r.best, improved: !r || r.improved !== false, scores: await window.mgCloud.board(m) };
+  }
+  const res = await fetch('/api/scores', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name, score, wave, mode: m }),
+  });
+  const data = await res.json();
+  if (!data.ok) throw new Error('fail');
+  return { rank: data.rank, improved: true, scores: data.scores };
+}
 async function loadBoard(el, m) {
   m = m || mode;
   try {
-    const res = await fetch('/api/scores?mode=' + m);
-    const data = await res.json();
-    if (data.ok) { renderBoard(el, data.scores, '', null, m); return; }
-    throw new Error('no_storage');
+    renderBoard(el, await cloudBoard(m), '', null, m);
   } catch {
-    renderBoard(el, localScores(m), '（云端排行榜未启用，以下为本机记录）', null, m);
+    renderBoard(el, localScores(m), LOCAL_NOTE, null, m);
   }
 }
 async function submitScore() {
@@ -5774,20 +5802,16 @@ async function submitScore() {
   submitted = true;
   $('submitBtn').disabled = true;
   $('submitBtn').textContent = '提交中…';
+  saveLocalScore(entry, m);                   // 本机也留一份，云端连不上时还能看
   try {
-    const res = await fetch('/api/scores', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name, score, wave, mode: m }),
-    });
-    const data = await res.json();
-    if (!data.ok) throw new Error('fail');
-    $('submitBtn').textContent = data.rank > 0 ? '已提交 · 第' + data.rank + '名' : '已提交';
-    renderBoard($('board'), data.scores, '', null, m);
+    const r = await cloudSubmit(m, name);
+    $('submitBtn').textContent = r.rank > 0
+      ? (r.improved ? '已提交 · 第' + r.rank + '名' : '没超过你的最好成绩 ' + r.best + ' · 第' + r.rank + '名')
+      : '已提交';
+    renderBoard($('board'), r.scores, '', null, m);
   } catch {
-    const list = saveLocalScore(entry, m);
     $('submitBtn').textContent = '已保存到本机';
-    renderBoard($('board'), list, '（云端排行榜未启用，以下为本机记录）', entry, m);
+    renderBoard($('board'), localScores(m), LOCAL_NOTE, entry, m);
   }
   $('submitRow').style.display = 'none';
   $('board').style.display = '';
@@ -6290,8 +6314,11 @@ function fsElement() {
 }
 
 // iOS Safari 的 iPhone 上没有全屏 API，此时靠自动横屏铺满
+// 被嵌进 iframe 且外层没给全屏权限时 fullscreenEnabled 是 false：隐藏 ⛶，用外层页面的全屏按钮
 const FS_SUPPORTED = !!(document.documentElement.requestFullscreen
-  || document.documentElement.webkitRequestFullscreen);
+  || document.documentElement.webkitRequestFullscreen)
+  && (document.fullscreenEnabled !== undefined ? document.fullscreenEnabled
+    : document.webkitFullscreenEnabled !== false);
 
 function toggleFullscreen() {
   const root = document.documentElement;
@@ -6335,7 +6362,10 @@ function applyLayout() {
   // 旋转后可用高度其实是屏幕宽度
   const usableH = rotated ? vw : vh;
   const usableW = rotated ? vh : vw;
-  document.body.classList.toggle('compact', usableH < 620 || usableW < 780);
+  // 按常规布局下战场能有多高来决定要不要紧凑：头部 + 卡槽约占 150px，战场保持 W:H、最宽 1800。
+  // 战场矮于 580px 时主菜单等弹层在常规布局下放不下（窄屏如 iPad 竖屏也是这样）
+  const estStageH = Math.min(usableH - 150, (Math.min(usableW, 1800) - 20) * H / W);
+  document.body.classList.toggle('compact', estStageH < 580 || usableW < 780);
   document.body.classList.toggle('fs', !!fsElement());
   // 矮而宽的屏幕：卡槽竖到左边，战场才吃得满
   document.body.classList.toggle('side', usableH < 520 && usableW > usableH);
@@ -6355,6 +6385,15 @@ function updateUiScale() {
   const cssW = el ? el.clientWidth : W;
   const k = (cssW || W) / W;                 // 画布相对逻辑尺寸的缩放
   uiScale = clamp(0.78 / k, 1, 2.2);
+  // 战场被放大时把渲染倍率跟上，免得大屏发糊
+  const max = clamp((window.devicePixelRatio || 1) * Math.max(1, k), 1, 2);
+  if (Math.abs(max - DPR_MAX) > 0.05) {
+    DPR_MAX = max;
+    DPR = clamp(DPR_MAX * renderK, 0.6, DPR_MAX);
+    cv.width = Math.round(W * DPR);
+    cv.height = Math.round(H * DPR);
+    try { bgCanvas = null; } catch (e) { /* 首次布局时背景缓存还没声明，本来就是空的 */ }
+  }
 }
 
 // 按可用空间给战场算出精确像素，保证永远是 940:526 且不被裁切
@@ -20074,7 +20113,7 @@ window.__game = {
   relayout: () => applyLayout(),
   get state() { return state; },
   get energy() { return energy; },
-  get history() { return history.slice(); },
+  get history() { return pullHistory.slice(); },
   get pity() { return pity; },
   get enemyCount() { return enemies.length; },
   get fxQuality() { return fxQuality; },

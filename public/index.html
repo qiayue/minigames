@@ -45,7 +45,7 @@
   }
   /* 一屏铺满：头部 + 卡槽固定高度，战场吃掉剩下的所有空间 */
   #wrap {
-    width: min(1180px, 100vw);
+    width: min(1800px, 100vw);   /* 大屏让战场跟着变大，不留大片黑边 */
     height: 100%;
     display: flex;
     flex-direction: column;
@@ -330,6 +330,8 @@
     align-items: center; justify-content: center; text-align: center;
     background: rgba(8, 12, 18, .82); backdrop-filter: blur(3px);
     padding: 18px; opacity: 0; pointer-events: none; transition: opacity .25s;
+    /* 战场比弹层内容矮时（窗口小、被嵌进页面）从顶部排起并允许滚动，按钮不会被切掉 */
+    justify-content: safe center; overflow-y: auto; overscroll-behavior: contain;
   }
   .ov.show { opacity: 1; pointer-events: auto; }
   .ov h1 { font-size: 34px; margin-bottom: 6px; letter-spacing: 2px; }
